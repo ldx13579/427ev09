@@ -1,6 +1,31 @@
 import numpy as np
 import matplotlib.pyplot as plt
-from src import DataPreprocessor, StackedAutoencoder, AnomalyDetector, Trainer
+import sys
+import os
+
+project_root = os.path.dirname(os.path.abspath(__file__))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+src_path = os.path.join(project_root, 'src')
+if src_path not in sys.path and os.path.exists(src_path):
+    sys.path.insert(0, src_path)
+
+try:
+    from src import DataPreprocessor, StackedAutoencoder, AnomalyDetector, Trainer
+except ImportError:
+    try:
+        from data_preprocessing import DataPreprocessor
+        from autoencoder import StackedAutoencoder
+        from anomaly_detector import AnomalyDetector
+        from train import Trainer
+    except ImportError as e:
+        raise ImportError(
+            f"无法导入所需模块。请确保在项目根目录运行脚本，或src包存在于Python路径中。\n"
+            f"当前工作目录: {os.getcwd()}\n"
+            f"项目根目录: {project_root}\n"
+            f"错误信息: {e}"
+        )
 
 
 def generate_synthetic_sensor_data(

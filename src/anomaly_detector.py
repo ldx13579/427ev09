@@ -29,29 +29,76 @@ class AnomalyDetector:
     def compute_reconstruction_error(
         self, 
         data: np.ndarray,
-        error_type: str = 'mse'
-    ) -> np.ndarray:
+        error_type: str = 'mse',
+        keep_original_dim: bool = False,
+        per_timestep: bool = False
+    ) -> Union[np.ndarray, Tuple[np.ndarray, Optional[np.ndarray]]]:
         reconstructions = self.model.reconstruct(data)
         
+        original_shape = data.shape
+        
+        if per_timestep and data.ndim == 3:
+            squared_diff = np.square(data - reconstructions)
+            abs_diff = np.abs(data - reconstructions)
+            
+            if error_type == 'mse':
+                per_timestep_errors = np.mean(squared_diff, axis=2)
+            elif error_type == 'mae':
+                per_timestep_errors = np.mean(abs_diff, axis=2)
+            elif error_type == 'rmse':
+                per_timestep_errors = np.sqrt(np.mean(squared_diff, axis=2))
+            else:
+                raise ValueError(f"Unknown error type: {error_type}")
+            
+            aggregated_errors = np.mean(per_timestep_errors, axis=1)
+            
+            if keep_original_dim:
+                return per_timestep_errors, aggregated_errors
+            return aggregated_errors
+        
         if data.ndim == 3:
-            data = data.reshape(data.shape[0], -1)
-            reconstructions = reconstructions.reshape(reconstructions.shape[0], -1)
+            data_flat = data.reshape(data.shape[0], -1)
+            reconstructions_flat = reconstructions.reshape(reconstructions.shape[0], -1)
+        else:
+            data_flat = data
+            reconstructions_flat = reconstructions
         
         if error_type == 'mse':
-            errors = np.mean(np.square(data - reconstructions), axis=1)
+            errors = np.mean(np.square(data_flat - reconstructions_flat), axis=1)
         elif error_type == 'mae':
-            errors = np.mean(np.abs(data - reconstructions), axis=1)
+            errors = np.mean(np.abs(data_flat - reconstructions_flat), axis=1)
         elif error_type == 'rmse':
-            errors = np.sqrt(np.mean(np.square(data - reconstructions), axis=1))
+            errors = np.sqrt(np.mean(np.square(data_flat - reconstructions_flat), axis=1))
         else:
             raise ValueError(f"Unknown error type: {error_type}")
+        
+        if keep_original_dim and data.ndim == 3:
+            return data - reconstructions, errors
         
         return errors
 
     def fit(self, normal_data: np.ndarray, error_type: str = 'mse'):
         print("Fitting anomaly detector on normal data...")
         
+        if normal_data is None or len(normal_data) == 0:
+            print("Warning: Normal data is empty. Using default fallback values.")
+            self.normal_errors = np.array([])
+            self.normal_mean = 1.0
+            self.normal_std = 0.5
+            self.threshold = self.normal_mean + self.std_multiplier * self.normal_std
+            print(f"Using fallback threshold: {self.threshold:.6f}")
+            return self
+        
         self.normal_errors = self.compute_reconstruction_error(normal_data, error_type)
+        
+        if self.normal_errors is None or len(self.normal_errors) == 0:
+            print("Warning: Computed normal errors are empty. Using default fallback values.")
+            self.normal_mean = 1.0
+            self.normal_std = 0.5
+            self.threshold = self.normal_mean + self.std_multiplier * self.normal_std
+            print(f"Using fallback threshold: {self.threshold:.6f}")
+            return self
+        
         self.normal_mean = np.mean(self.normal_errors)
         self.normal_std = np.std(self.normal_errors)
         
@@ -68,6 +115,13 @@ class AnomalyDetector:
         return self
 
     def _calculate_threshold(self):
+        if self.normal_errors is None or len(self.normal_errors) == 0:
+            print("Warning: normal_errors is empty. Using fallback threshold.")
+            self.normal_mean = 1.0 if self.normal_mean is None else self.normal_mean
+            self.normal_std = 0.5 if self.normal_std is None else self.normal_std
+            self.threshold = self.normal_mean + self.std_multiplier * self.normal_std
+            return
+        
         if self.threshold_method == 'mean_3std':
             self.threshold = self.normal_mean + self.std_multiplier * self.normal_std
         elif self.threshold_method == 'mean_2std':
@@ -175,9 +229,21 @@ class AnomalyDetector:
         save_path: Optional[str] = None,
         bins: int = 50
     ):
+        has_data = False
+        
+        if self.normal_errors is not None and len(self.normal_errors) > 0:
+            has_data = True
+        
+        if test_scores is not None and len(test_scores) > 0:
+            has_data = True
+        
+        if not has_data:
+            print("Warning: No valid data available for plotting error distribution.")
+            return
+        
         plt.figure(figsize=(12, 8))
         
-        if self.normal_errors is not None:
+        if self.normal_errors is not None and len(self.normal_errors) > 0:
             sns.histplot(
                 self.normal_errors, 
                 bins=bins, 
@@ -187,9 +253,12 @@ class AnomalyDetector:
                 label='Normal (Training)'
             )
         
-        if test_scores is not None and test_labels is not None:
-            normal_test = test_scores[test_labels == 0]
-            anomaly_test = test_scores[test_labels == 1]
+        if test_scores is not None and test_labels is not None and len(test_scores) > 0:
+            normal_mask = test_labels == 0
+            anomaly_mask = test_labels == 1
+            
+            normal_test = test_scores[normal_mask]
+            anomaly_test = test_scores[anomaly_mask]
             
             if len(normal_test) > 0:
                 sns.histplot(
@@ -223,7 +292,11 @@ class AnomalyDetector:
         plt.title('Reconstruction Error Distribution', fontsize=16)
         plt.xlabel('Reconstruction Error', fontsize=12)
         plt.ylabel('Count', fontsize=12)
-        plt.legend(fontsize=10)
+        
+        handles, labels = plt.gca().get_legend_handles_labels()
+        if handles:
+            plt.legend(handles=handles, labels=labels, fontsize=10)
+        
         plt.grid(True, alpha=0.3)
         plt.yscale('log')
         
@@ -239,6 +312,10 @@ class AnomalyDetector:
         labels: Optional[np.ndarray] = None,
         save_path: Optional[str] = None
     ):
+        if scores is None or len(scores) == 0:
+            print("Warning: No valid scores available for plotting anomaly scores.")
+            return
+        
         plt.figure(figsize=(15, 6))
         
         plt.plot(scores, label='Reconstruction Error', color='blue', alpha=0.7)
@@ -252,7 +329,7 @@ class AnomalyDetector:
                 label=f'Threshold: {self.threshold:.4f}'
             )
         
-        if labels is not None:
+        if labels is not None and len(labels) == len(scores):
             anomaly_indices = np.where(labels == 1)[0]
             if len(anomaly_indices) > 0:
                 plt.scatter(
@@ -264,22 +341,27 @@ class AnomalyDetector:
                     label='True Anomalies'
                 )
         
-        predicted_anomalies = np.where(scores > self.threshold)[0]
-        if len(predicted_anomalies) > 0:
-            plt.scatter(
-                predicted_anomalies, 
-                scores[predicted_anomalies], 
-                color='orange', 
-                s=30, 
-                marker='x',
-                zorder=4,
-                label='Predicted Anomalies'
-            )
+        if self.threshold is not None:
+            predicted_anomalies = np.where(scores > self.threshold)[0]
+            if len(predicted_anomalies) > 0:
+                plt.scatter(
+                    predicted_anomalies, 
+                    scores[predicted_anomalies], 
+                    color='orange', 
+                    s=30, 
+                    marker='x',
+                    zorder=4,
+                    label='Predicted Anomalies'
+                )
         
         plt.title('Anomaly Scores Over Time', fontsize=16)
         plt.xlabel('Sample Index', fontsize=12)
         plt.ylabel('Reconstruction Error', fontsize=12)
-        plt.legend(fontsize=10)
+        
+        handles, legend_labels = plt.gca().get_legend_handles_labels()
+        if handles:
+            plt.legend(handles=handles, labels=legend_labels, fontsize=10)
+        
         plt.grid(True, alpha=0.3)
         
         if save_path:
