@@ -410,7 +410,13 @@ class VAEGMMAnomalyDetector:
         learning_rate: float = 0.1,
         update_threshold: bool = True,
         threshold_learning_rate: float = 0.01,
-        use_latent_mean: bool = True
+        use_latent_mean: bool = True,
+        finetune_encoder: bool = True,
+        encoder_learning_rate: float = 1e-4,
+        encoder_batch_size: int = 32,
+        encoder_epochs_per_batch: int = 1,
+        freeze_decoder: bool = True,
+        shuffle_batches: bool = False
     ) -> Dict:
         if not self.is_fitted:
             raise RuntimeError("Detector has not been fitted yet. Call fit() first.")
@@ -421,50 +427,110 @@ class VAEGMMAnomalyDetector:
                 'message': 'No new normal data provided for update'
             }
         
-        print("=" * 60)
-        print("Performing Online Update")
-        print("=" * 60)
+        print("=" * 65)
+        print("Performing Online Update with Full Batch Processing")
+        print("=" * 65)
         
         update_info = {}
+        n_samples = len(X_new_normal)
         
-        print(f"\n1. Processing {len(X_new_normal)} new normal samples...")
+        print(f"\n1. Processing ALL {n_samples} new normal samples (no truncation)...")
         
+        if finetune_encoder:
+            print(f"\n2. Finetuning VAE encoder on ALL {n_samples} samples...")
+            print(f"   Batch size: {encoder_batch_size}, Learning rate: {encoder_learning_rate}")
+            print(f"   Freeze decoder: {freeze_decoder}, Epochs per batch: {encoder_epochs_per_batch}")
+            
+            n_batches = (n_samples + encoder_batch_size - 1) // encoder_batch_size
+            print(f"   Total batches: {n_batches}")
+            
+            finetune_result = self.vae.finetune_batches(
+                x_data=X_new_normal,
+                batch_size=encoder_batch_size,
+                learning_rate=encoder_learning_rate,
+                freeze_decoder=freeze_decoder,
+                epochs_per_batch=encoder_epochs_per_batch,
+                shuffle=shuffle_batches,
+                verbose=1
+            )
+            
+            update_info['encoder_finetune'] = finetune_result
+            print(f"   Encoder finetuning completed. Mean loss: {finetune_result.get('mean_loss', 'N/A')}")
+        
+        print(f"\n3. Computing latent representations from UPDATED encoder...")
         latent_new = self.get_latent_representation(
             X_new_normal, 
             use_latent_mean=use_latent_mean
         )
         
-        print(f"2. Updating GMM cluster centers (learning_rate={learning_rate})...")
-        gmm_update_info = self.gmm.update_centers_online(
-            latent_new,
-            learning_rate=learning_rate,
-            assign_to_nearest=True
-        )
-        update_info['gmm_update'] = gmm_update_info
+        print(f"\n4. Updating GMM cluster centers on ALL {n_samples} latent samples...")
+        print(f"   Learning rate: {learning_rate}")
         
-        n_updated = sum(
-            1 for k, info in gmm_update_info['per_cluster_updates'].items()
-            if info.get('n_new', 0) > 0
-        )
-        print(f"   Updated {n_updated} out of {self.gmm.n_components} clusters")
+        n_batches_gmm = (n_samples + encoder_batch_size - 1) // encoder_batch_size
+        indices = np.arange(n_samples)
+        if shuffle_batches:
+            np.random.shuffle(indices)
+        
+        all_cluster_updates = []
+        total_samples_processed = 0
+        
+        for batch_idx in range(n_batches_gmm):
+            start = batch_idx * encoder_batch_size
+            end = min(start + encoder_batch_size, n_samples)
+            batch_indices = indices[start:end]
+            
+            batch_latent = latent_new[batch_indices]
+            
+            gmm_update_info = self.gmm.update_centers_online(
+                batch_latent,
+                learning_rate=learning_rate,
+                assign_to_nearest=True
+            )
+            
+            all_cluster_updates.append(gmm_update_info)
+            total_samples_processed += len(batch_latent)
+        
+        update_info['gmm_updates'] = all_cluster_updates
+        update_info['total_samples_processed'] = total_samples_processed
+        
+        print(f"   GMM updates completed. Total samples processed: {total_samples_processed}")
+        
+        cluster_stats = {}
+        for k in range(self.gmm.n_components):
+            cluster_stats[k] = {
+                'mean': self.gmm.means_[k].copy(),
+                'weight': self.gmm.weights_[k]
+            }
+        update_info['final_cluster_centers'] = cluster_stats
         
         if update_threshold:
-            print(f"\n3. Updating anomaly threshold (threshold_learning_rate={threshold_learning_rate})...")
+            print(f"\n5. Updating anomaly threshold using ALL {n_samples} samples...")
+            print(f"   Threshold learning rate: {threshold_learning_rate}")
             
             new_scores = self.compute_anomaly_score(X_new_normal)
             
             new_mean = np.mean(new_scores)
             new_std = np.std(new_scores)
+            new_percentile = np.percentile(new_scores, self.threshold_percentile)
             
             old_mean = self.normal_mean
             old_std = self.normal_std
             old_threshold = self.threshold
             
-            self.normal_mean = (1 - threshold_learning_rate) * self.normal_mean + threshold_learning_rate * new_mean
-            self.normal_std = (1 - threshold_learning_rate) * self.normal_std + threshold_learning_rate * new_std
+            if self.normal_mean is not None and self.normal_std is not None:
+                self.normal_mean = (1 - threshold_learning_rate) * self.normal_mean + threshold_learning_rate * new_mean
+                self.normal_std = (1 - threshold_learning_rate) * self.normal_std + threshold_learning_rate * new_std
+            else:
+                self.normal_mean = new_mean
+                self.normal_std = new_std
             
             if self.threshold_method == 'mean_std':
                 self.threshold = self.normal_mean + self.std_multiplier * self.normal_std
+            elif self.threshold_method == 'percentile':
+                if self.threshold is not None:
+                    self.threshold = (1 - threshold_learning_rate) * self.threshold + threshold_learning_rate * new_percentile
+                else:
+                    self.threshold = new_percentile
             
             update_info['threshold_update'] = {
                 'old_mean': old_mean,
@@ -474,14 +540,23 @@ class VAEGMMAnomalyDetector:
                 'new_std': new_std,
                 'updated_std': self.normal_std,
                 'old_threshold': old_threshold,
-                'new_threshold': self.threshold
+                'new_threshold': self.threshold,
+                'new_percentile_value': new_percentile
             }
             
-            print(f"   Threshold updated from {old_threshold:.6f} to {self.threshold:.6f}")
+            print(f"   Threshold updated from {old_threshold if old_threshold else 'N/A':.6f} to {self.threshold:.6f}")
         
-        print("\n" + "=" * 60)
-        print("Online Update Completed")
-        print("=" * 60)
+        update_info['status'] = 'success'
+        update_info['n_samples_used'] = n_samples
+        update_info['encoder_finetuned'] = finetune_encoder
+        
+        print("\n" + "=" * 65)
+        print("Online Update Completed Summary")
+        print("=" * 65)
+        print(f"  ✓ Total samples processed: {n_samples} (NO TRUNCATION)")
+        print(f"  ✓ Encoder finetuned: {finetune_encoder}")
+        print(f"  ✓ GMM centers updated: Yes")
+        print(f"  ✓ Threshold updated: {update_threshold}")
         
         return update_info
 

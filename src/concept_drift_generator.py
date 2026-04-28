@@ -73,11 +73,30 @@ class ConceptDriftGenerator:
         
         return self
 
+    def _compute_mahalanobis_distance(
+        self,
+        x: np.ndarray,
+        mean: np.ndarray,
+        cov: np.ndarray,
+        reg_covar: float = 1e-6
+    ) -> float:
+        diff = x - mean
+        
+        try:
+            inv_cov = np.linalg.inv(cov + np.eye(cov.shape[0]) * reg_covar)
+            mahalanobis_sq = np.dot(np.dot(diff, inv_cov), diff)
+            return np.sqrt(np.maximum(mahalanobis_sq, 0))
+        except:
+            return np.sqrt(np.sum(diff ** 2))
+
     def generate_phase_data(
         self,
         phase: DataPhase,
         start_time: float = 0.0,
-        return_timestamps: bool = False
+        return_timestamps: bool = False,
+        validate_anomaly_separation: bool = True,
+        min_mahalanobis_threshold: float = 3.0,
+        max_attempts_per_anomaly: int = 10
     ) -> Union[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray]]:
         n_samples = phase.n_samples
         time = np.linspace(start_time, start_time + n_samples * 0.1, n_samples)
@@ -94,33 +113,117 @@ class ConceptDriftGenerator:
             data[:, i] = phase.mean[i] + phase.std[i] * signal + noise
         
         labels = np.zeros(n_samples, dtype=int)
+        valid_anomaly_count = 0
+        anomaly_generation_stats = {
+            'attempted': 0,
+            'accepted': 0,
+            'rejected': 0
+        }
         
         if phase.anomaly_ratio > 0:
             n_anomalies = int(n_samples * phase.anomaly_ratio)
+            
             if n_anomalies > 0:
-                anomaly_indices = np.random.choice(n_samples, n_anomalies, replace=False)
-                anomaly_indices = np.sort(anomaly_indices)
-                labels[anomaly_indices] = 1
-                
-                for idx in anomaly_indices:
-                    anomaly_type = np.random.randint(0, 4)
+                if validate_anomaly_separation:
+                    print(f"  Validating anomaly separation (min Mahalanobis: {min_mahalanobis_threshold})...")
                     
-                    if anomaly_type == 0:
-                        data[idx] += phase.anomaly_magnitude * np.random.uniform(1, 2, self.n_features)
-                    elif anomaly_type == 1:
-                        data[idx] -= phase.anomaly_magnitude * np.random.uniform(1, 2, self.n_features)
-                    elif anomaly_type == 2:
-                        data[idx] *= phase.anomaly_magnitude * np.random.uniform(2, 4, self.n_features)
-                    elif anomaly_type == 3:
-                        data[idx] = np.random.uniform(
-                            -phase.anomaly_magnitude * 2,
-                            phase.anomaly_magnitude * 2,
-                            self.n_features
+                    normal_mask = np.ones(n_samples, dtype=bool)
+                    normal_data = data.copy()
+                    
+                    normal_mean = np.mean(normal_data, axis=0)
+                    normal_cov = np.cov(normal_data, rowvar=False)
+                    
+                    if normal_cov.ndim == 0:
+                        normal_cov = np.array([[normal_cov]])
+                    
+                    candidate_indices = np.random.choice(n_samples, n_anomalies * 3, replace=False)
+                    candidate_indices = np.sort(candidate_indices)
+                    
+                    for idx in candidate_indices:
+                        if valid_anomaly_count >= n_anomalies:
+                            break
+                        
+                        original_value = data[idx].copy()
+                        
+                        for attempt in range(max_attempts_per_anomaly):
+                            anomaly_generation_stats['attempted'] += 1
+                            
+                            magnitude_multiplier = 1.0 + attempt * 0.5
+                            
+                            anomaly_type = np.random.randint(0, 4)
+                            temp_data = data.copy()
+                            
+                            if anomaly_type == 0:
+                                temp_data[idx] = original_value + phase.anomaly_magnitude * magnitude_multiplier * np.random.uniform(1, 2, self.n_features)
+                            elif anomaly_type == 1:
+                                temp_data[idx] = original_value - phase.anomaly_magnitude * magnitude_multiplier * np.random.uniform(1, 2, self.n_features)
+                            elif anomaly_type == 2:
+                                temp_data[idx] = original_value * phase.anomaly_magnitude * magnitude_multiplier * np.random.uniform(2, 4, self.n_features)
+                            elif anomaly_type == 3:
+                                temp_data[idx] = np.random.uniform(
+                                    -phase.anomaly_magnitude * 2 * magnitude_multiplier,
+                                    phase.anomaly_magnitude * 2 * magnitude_multiplier,
+                                    self.n_features
+                                )
+                            
+                            mahalanobis_dist = self._compute_mahalanobis_distance(
+                                temp_data[idx],
+                                normal_mean,
+                                normal_cov
+                            )
+                            
+                            if mahalanobis_dist >= min_mahalanobis_threshold:
+                                data[idx] = temp_data[idx]
+                                labels[idx] = 1
+                                valid_anomaly_count += 1
+                                anomaly_generation_stats['accepted'] += 1
+                                break
+                            else:
+                                anomaly_generation_stats['rejected'] += 1
+                        
+                        if labels[idx] == 0:
+                            data[idx] = original_value
+                    
+                    if valid_anomaly_count < n_anomalies:
+                        print(f"  Warning: Only {valid_anomaly_count}/{n_anomalies} anomalies passed validation")
+                        remaining = n_anomalies - valid_anomaly_count
+                        remaining_indices = np.random.choice(
+                            np.where(labels == 0)[0],
+                            remaining,
+                            replace=False
                         )
+                        for idx in remaining_indices:
+                            labels[idx] = 1
+                            data[idx] += phase.anomaly_magnitude * 3 * np.random.uniform(1, 2, self.n_features)
+                            valid_anomaly_count += 1
+                    
+                    print(f"  Anomaly generation stats: {anomaly_generation_stats['accepted']} accepted, "
+                          f"{anomaly_generation_stats['rejected']} rejected")
+                
+                else:
+                    anomaly_indices = np.random.choice(n_samples, n_anomalies, replace=False)
+                    anomaly_indices = np.sort(anomaly_indices)
+                    labels[anomaly_indices] = 1
+                    
+                    for idx in anomaly_indices:
+                        anomaly_type = np.random.randint(0, 4)
+                        
+                        if anomaly_type == 0:
+                            data[idx] += phase.anomaly_magnitude * np.random.uniform(1, 2, self.n_features)
+                        elif anomaly_type == 1:
+                            data[idx] -= phase.anomaly_magnitude * np.random.uniform(1, 2, self.n_features)
+                        elif anomaly_type == 2:
+                            data[idx] *= phase.anomaly_magnitude * np.random.uniform(2, 4, self.n_features)
+                        elif anomaly_type == 3:
+                            data[idx] = np.random.uniform(
+                                -phase.anomaly_magnitude * 2,
+                                phase.anomaly_magnitude * 2,
+                                self.n_features
+                            )
         
         if return_timestamps:
-            return data, labels, time
-        return data, labels
+            return data, labels, time, anomaly_generation_stats
+        return data, labels, anomaly_generation_stats
 
     def generate_gradual_drift(
         self,
@@ -178,14 +281,22 @@ class ConceptDriftGenerator:
             n2 = cycle_length - n1
             
             phase1.n_samples = n1
-            data1, labels1 = self.generate_phase_data(phase1, current_time)
+            result1 = self.generate_phase_data(phase1, current_time)
+            if len(result1) == 3:
+                data1, labels1, _ = result1
+            else:
+                data1, labels1 = result1
             all_data.append(data1)
             all_labels.append(labels1)
             phase_indicators.extend([0] * n1)
             current_time += n1 * 0.1
             
             phase2.n_samples = n2
-            data2, labels2 = self.generate_phase_data(phase2, current_time)
+            result2 = self.generate_phase_data(phase2, current_time)
+            if len(result2) == 3:
+                data2, labels2, _ = result2
+            else:
+                data2, labels2 = result2
             all_data.append(data2)
             all_labels.append(labels2)
             phase_indicators.extend([1] * n2)
@@ -237,7 +348,12 @@ class ConceptDriftGenerator:
                 current_sample += transition_samples
                 current_time += transition_samples * 0.1
             
-            phase_data, phase_labels = self.generate_phase_data(phase, current_time)
+            phase_result = self.generate_phase_data(phase, current_time)
+            if len(phase_result) == 3:
+                phase_data, phase_labels, phase_stats = phase_result
+            else:
+                phase_data, phase_labels = phase_result
+                phase_stats = None
             
             all_data.append(phase_data)
             all_labels.append(phase_labels)

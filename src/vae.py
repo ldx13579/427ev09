@@ -208,3 +208,148 @@ class VariationalAutoencoder:
 
     def save_model(self, filepath: str):
         self.vae.save(filepath)
+
+    def online_finetune(
+        self,
+        x_batch: np.ndarray,
+        learning_rate: Optional[float] = None,
+        freeze_decoder: bool = True,
+        epochs_per_batch: int = 1,
+        verbose: int = 0
+    ) -> Dict:
+        if x_batch is None or len(x_batch) == 0:
+            return {'status': 'no_data', 'message': 'No data provided for finetuning'}
+        
+        original_learning_rate = self.learning_rate
+        if learning_rate is not None:
+            self.learning_rate = learning_rate
+            self.vae.optimizer.learning_rate.assign(learning_rate)
+        
+        original_trainable = {}
+        if freeze_decoder:
+            for layer in self.decoder.layers:
+                original_trainable[layer.name] = layer.trainable
+                layer.trainable = False
+            
+            self._compile_vae()
+        
+        history = self.vae.fit(
+            x_batch, x_batch,
+            epochs=epochs_per_batch,
+            batch_size=len(x_batch),
+            shuffle=False,
+            verbose=verbose
+        )
+        
+        if freeze_decoder:
+            for layer in self.decoder.layers:
+                if layer.name in original_trainable:
+                    layer.trainable = original_trainable[layer.name]
+            
+            self.vae.optimizer.learning_rate.assign(original_learning_rate)
+            self._compile_vae()
+        
+        return {
+            'status': 'success',
+            'loss': history.history['loss'][-1] if history.history else None,
+            'epochs_run': epochs_per_batch,
+            'freeze_decoder': freeze_decoder,
+            'learning_rate_used': learning_rate if learning_rate else original_learning_rate
+        }
+
+    def finetune_batches(
+        self,
+        x_data: np.ndarray,
+        batch_size: int = 32,
+        learning_rate: Optional[float] = None,
+        freeze_decoder: bool = True,
+        epochs_per_batch: int = 1,
+        shuffle: bool = False,
+        verbose: int = 1
+    ) -> Dict:
+        if x_data is None or len(x_data) == 0:
+            return {'status': 'no_data', 'message': 'No data provided for batch finetuning'}
+        
+        n_samples = len(x_data)
+        indices = np.arange(n_samples)
+        
+        if shuffle:
+            np.random.shuffle(indices)
+        
+        n_batches = (n_samples + batch_size - 1) // batch_size
+        batch_losses = []
+        
+        if verbose >= 1:
+            print(f"Starting batch finetuning: {n_samples} samples, {n_batches} batches")
+        
+        for batch_idx in range(n_batches):
+            start = batch_idx * batch_size
+            end = min(start + batch_size, n_samples)
+            batch_indices = indices[start:end]
+            x_batch = x_data[batch_indices]
+            
+            result = self.online_finetune(
+                x_batch,
+                learning_rate=learning_rate,
+                freeze_decoder=freeze_decoder,
+                epochs_per_batch=epochs_per_batch,
+                verbose=0
+            )
+            
+            if result['loss'] is not None:
+                batch_losses.append(result['loss'])
+            
+            if verbose >= 2:
+                print(f"Batch {batch_idx+1}/{n_batches}: loss = {result['loss']:.6f}")
+        
+        mean_loss = np.mean(batch_losses) if batch_losses else None
+        
+        if verbose >= 1:
+            print(f"Batch finetuning completed. Mean loss: {mean_loss:.6f}")
+        
+        return {
+            'status': 'success',
+            'n_samples': n_samples,
+            'n_batches': n_batches,
+            'batch_losses': batch_losses,
+            'mean_loss': mean_loss,
+            'freeze_decoder': freeze_decoder
+        }
+
+    def get_encoder_weights(self) -> List:
+        weights = []
+        for layer in self.encoder.layers:
+            if len(layer.get_weights()) > 0:
+                weights.append({
+                    'layer_name': layer.name,
+                    'weights': layer.get_weights()
+                })
+        return weights
+
+    def set_encoder_weights(self, weights: List):
+        for weight_info in weights:
+            layer_name = weight_info['layer_name']
+            layer_weights = weight_info['weights']
+            
+            for layer in self.encoder.layers:
+                if layer.name == layer_name:
+                    layer.set_weights(layer_weights)
+                    break
+
+    def get_encoder_output(
+        self,
+        x: np.ndarray,
+        layer_index: Optional[int] = None
+    ) -> np.ndarray:
+        if layer_index is None:
+            z_mean, z_log_var, z = self.encode(x, return_distribution_params=True)
+            return z_mean
+        
+        if layer_index < 0 or layer_index >= len(self.encoder.layers):
+            raise ValueError(f"Layer index {layer_index} out of range")
+        
+        intermediate_model = Model(
+            inputs=self.encoder.input,
+            outputs=self.encoder.layers[layer_index].output
+        )
+        return intermediate_model.predict(x, verbose=0)
