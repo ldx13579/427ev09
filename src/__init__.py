@@ -16,6 +16,31 @@ from .evaluation_comparison import (
     ModelComparisonEvaluator,
     create_comparison_models
 )
+from .graph_builder import (
+    GraphBuilder,
+    DynamicGraphBuilder,
+    build_sensor_graph,
+    compute_pairwise_mutual_info
+)
+from .gvae import (
+    GraphConvolution,
+    SamplingLayer,
+    GraphEncoder,
+    GraphDecoder,
+    GraphReconstructionLayer,
+    GraphVariationalAutoencoder
+)
+from .adversarial_regularization import (
+    GraphAnomalyGenerator,
+    GraphDiscriminator,
+    AdversarialGVAE
+)
+from .gvae_anomaly_detector import GVAEAnomalyDetector
+from .gvae_evaluation import (
+    PhaseMetrics,
+    GVAEEvaluator,
+    create_default_evaluator
+)
 
 __all__ = [
     'DataPreprocessor', 
@@ -32,5 +57,22 @@ __all__ = [
     'create_industrial_sensor_scenario',
     'EvaluationMetrics',
     'ModelComparisonEvaluator',
-    'create_comparison_models'
+    'create_comparison_models',
+    'GraphBuilder',
+    'DynamicGraphBuilder',
+    'build_sensor_graph',
+    'compute_pairwise_mutual_info',
+    'GraphConvolution',
+    'SamplingLayer',
+    'GraphEncoder',
+    'GraphDecoder',
+    'GraphReconstructionLayer',
+    'GraphVariationalAutoencoder',
+    'GraphAnomalyGenerator',
+    'GraphDiscriminator',
+    'AdversarialGVAE',
+    'GVAEAnomalyDetector',
+    'PhaseMetrics',
+    'GVAEEvaluator',
+    'create_default_evaluator'
 ]
