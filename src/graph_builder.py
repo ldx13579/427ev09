@@ -245,32 +245,80 @@ class DynamicGraphBuilder(GraphBuilder):
         self.update_rate = update_rate
         self.history_adjacency = []
         self.history_weights = []
+        
+        self.initial_adjacency = None
+        self.initial_weights = None
+        self.initial_physical_connections = None
+
+    def build_initial_graph(
+        self,
+        data: np.ndarray,
+        physical_connections: Optional[Dict[Tuple[int, int], float]] = None,
+        edge_method: Optional[str] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        self.initial_physical_connections = physical_connections
+        
+        adjacency = self.build_from_data(
+            data, 
+            edge_method=edge_method,
+            physical_couplings=physical_connections
+        )
+        
+        self.initial_adjacency = self.adjacency_matrix.copy()
+        self.initial_weights = self.edge_weights.copy()
+        
+        return self.initial_adjacency, self.initial_weights
 
     def update_graph(
         self,
         new_data: np.ndarray,
-        edge_method: Optional[str] = None
+        edge_method: Optional[str] = None,
+        preserve_physical_connections: bool = True
     ) -> Tuple[np.ndarray, np.ndarray]:
         if self.adjacency_matrix is not None:
             self.history_adjacency.append(self.adjacency_matrix.copy())
             self.history_weights.append(self.edge_weights.copy())
         
         new_adj = self.build_from_data(new_data, edge_method=edge_method)
+        new_weights = self.edge_weights.copy()
         
-        if len(self.history_adjacency) > 0:
-            old_adj = self.history_adjacency[-1]
-            old_weights = self.history_weights[-1]
+        if preserve_physical_connections and self.initial_physical_connections is not None:
+            for (i, j), weight in self.initial_physical_connections.items():
+                if 0 <= i < self.n_nodes and 0 <= j < self.n_nodes:
+                    new_adj[i, j] = 1.0
+                    new_adj[j, i] = 1.0
+                    new_weights[i, j] = weight
+                    new_weights[j, i] = weight
+        
+        if self.initial_adjacency is not None and preserve_physical_connections:
+            residual_mask = (self.initial_adjacency > 0)
+            new_adj = np.maximum(new_adj, self.initial_adjacency * residual_mask)
             
-            self.adjacency_matrix = (
-                (1 - self.update_rate) * old_adj + 
-                self.update_rate * new_adj
-            )
-            self.edge_weights = (
-                (1 - self.update_rate) * old_weights + 
-                self.update_rate * self.edge_weights
-            )
+            for i in range(self.n_nodes):
+                for j in range(self.n_nodes):
+                    if residual_mask[i, j] and self.initial_weights[i, j] > new_weights[i, j]:
+                        new_weights[i, j] = self.initial_weights[i, j]
+        
+        if self.normalize:
+            new_weights = self._normalize_weights(new_weights)
+        
+        self.adjacency_matrix = new_adj
+        self.edge_weights = new_weights
         
         return self.adjacency_matrix, self.edge_weights
+
+    def get_initial_physical_adjacency(self) -> Optional[np.ndarray]:
+        if self.initial_adjacency is None:
+            return None
+        
+        physical_adj = np.zeros_like(self.initial_adjacency)
+        if self.initial_physical_connections:
+            for (i, j) in self.initial_physical_connections.keys():
+                if 0 <= i < self.n_nodes and 0 <= j < self.n_nodes:
+                    physical_adj[i, j] = 1.0
+                    physical_adj[j, i] = 1.0
+        
+        return physical_adj
 
     def detect_graph_changes(
         self,

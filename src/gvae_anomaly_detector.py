@@ -61,6 +61,13 @@ class GVAEAnomalyDetector:
         self.normal_std = None
         self.is_fitted = False
         
+        self.score_stats = {
+            'sample_node_error': {'mean': 0.0, 'std': 1.0},
+            'graph_recon_error': {'mean': 0.0, 'std': 1.0},
+            'kl_divergence': {'mean': 0.0, 'std': 1.0},
+            'discriminator_score': {'mean': 0.0, 'std': 1.0}
+        }
+        
         self._build_models()
 
     def _build_models(self):
@@ -108,15 +115,31 @@ class GVAEAnomalyDetector:
     def build_graph(
         self,
         X: np.ndarray,
-        physical_connections: Optional[Dict[Tuple[int, int], float]] = None
+        physical_connections: Optional[Dict[Tuple[int, int], float]] = None,
+        preserve_physical_connections: bool = True
     ) -> np.ndarray:
         if X.ndim == 3:
             X_reshaped = X.transpose(1, 0, 2).reshape(self.n_nodes, -1)
         else:
             X_reshaped = X.T
         
-        if isinstance(self.graph_builder, DynamicGraphBuilder) and self.adjacency_matrix is not None:
-            self.adjacency_matrix, _ = self.graph_builder.update_graph(X_reshaped)
+        if isinstance(self.graph_builder, DynamicGraphBuilder):
+            if self.adjacency_matrix is not None:
+                self.adjacency_matrix, _ = self.graph_builder.update_graph(
+                    X_reshaped,
+                    preserve_physical_connections=preserve_physical_connections
+                )
+            else:
+                if hasattr(self.graph_builder, 'build_initial_graph'):
+                    self.adjacency_matrix, _ = self.graph_builder.build_initial_graph(
+                        X_reshaped,
+                        physical_connections=physical_connections
+                    )
+                else:
+                    self.adjacency_matrix = self.graph_builder.build_from_data(
+                        X_reshaped,
+                        physical_couplings=physical_connections
+                    )
         else:
             self.adjacency_matrix = self.graph_builder.build_from_data(
                 X_reshaped,
@@ -234,10 +257,22 @@ class GVAEAnomalyDetector:
         self.normal_mean = np.mean(self.normal_scores['combined_score'])
         self.normal_std = np.std(self.normal_scores['combined_score'])
         
-        print(f"\nNormal score statistics:")
+        for score_key in ['sample_node_error', 'graph_recon_error', 'kl_divergence']:
+            if score_key in self.normal_scores:
+                self.score_stats[score_key]['mean'] = np.mean(self.normal_scores[score_key])
+                self.score_stats[score_key]['std'] = np.std(self.normal_scores[score_key])
+        
+        if self.use_adversarial and 'discriminator_score' in self.normal_scores:
+            self.score_stats['discriminator_score']['mean'] = np.mean(self.normal_scores['discriminator_score'])
+            self.score_stats['discriminator_score']['std'] = np.std(self.normal_scores['discriminator_score'])
+        
+        print(f"\nNormal score statistics (before z-score):")
         print(f"  Combined score - Mean: {self.normal_mean:.6f}, Std: {self.normal_std:.6f}")
-        print(f"  Node recon error - Mean: {np.mean(self.normal_scores['sample_node_error']):.6f}")
-        print(f"  Graph recon error - Mean: {np.mean(self.normal_scores['graph_recon_error']):.6f}")
+        print(f"  Node recon error - Mean: {self.score_stats['sample_node_error']['mean']:.6f}, Std: {self.score_stats['sample_node_error']['std']:.6f}")
+        print(f"  Graph recon error - Mean: {self.score_stats['graph_recon_error']['mean']:.6f}, Std: {self.score_stats['graph_recon_error']['std']:.6f}")
+        print(f"  KL divergence - Mean: {self.score_stats['kl_divergence']['mean']:.6f}, Std: {self.score_stats['kl_divergence']['std']:.6f}")
+        if self.use_adversarial:
+            print(f"  Discriminator score - Mean: {self.score_stats['discriminator_score']['mean']:.6f}, Std: {self.score_stats['discriminator_score']['std']:.6f}")
         
         print("\n4. Setting anomaly threshold...")
         self._calculate_threshold()
@@ -280,7 +315,8 @@ class GVAEAnomalyDetector:
         self,
         X: np.ndarray,
         adj: Optional[np.ndarray] = None,
-        return_individual: bool = False
+        return_individual: bool = False,
+        use_zscore_normalization: bool = True
     ) -> Union[np.ndarray, Dict[str, np.ndarray]]:
         if adj is None:
             if self.adjacency_matrix is not None:
@@ -297,29 +333,209 @@ class GVAEAnomalyDetector:
         if self.use_adversarial:
             scores = self.gvae_model.compute_anomaly_score(X, adj_3d)
             
-            combined_score = (
-                self.node_recon_weight * scores['sample_node_error'] +
-                self.graph_recon_weight * scores['graph_recon_error'] +
-                self.kl_weight * scores['kl_divergence'] +
-                self.discriminator_weight * scores['discriminator_score']
-            )
+            if use_zscore_normalization and self.is_fitted:
+                norm_node_error = self._zscore_normalize(
+                    scores['sample_node_error'], 
+                    self.score_stats['sample_node_error']['mean'],
+                    self.score_stats['sample_node_error']['std']
+                )
+                norm_graph_error = self._zscore_normalize(
+                    scores['graph_recon_error'],
+                    self.score_stats['graph_recon_error']['mean'],
+                    self.score_stats['graph_recon_error']['std']
+                )
+                norm_kl = self._zscore_normalize(
+                    scores['kl_divergence'],
+                    self.score_stats['kl_divergence']['mean'],
+                    self.score_stats['kl_divergence']['std']
+                )
+                norm_discriminator = self._zscore_normalize(
+                    scores['discriminator_score'],
+                    self.score_stats['discriminator_score']['mean'],
+                    self.score_stats['discriminator_score']['std']
+                )
+                
+                combined_score = (
+                    self.node_recon_weight * norm_node_error +
+                    self.graph_recon_weight * norm_graph_error +
+                    self.kl_weight * norm_kl +
+                    self.discriminator_weight * norm_discriminator
+                )
+                
+                scores['normalized_sample_node_error'] = norm_node_error
+                scores['normalized_graph_recon_error'] = norm_graph_error
+                scores['normalized_kl_divergence'] = norm_kl
+                scores['normalized_discriminator_score'] = norm_discriminator
+            else:
+                combined_score = (
+                    self.node_recon_weight * scores['sample_node_error'] +
+                    self.graph_recon_weight * scores['graph_recon_error'] +
+                    self.kl_weight * scores['kl_divergence'] +
+                    self.discriminator_weight * scores['discriminator_score']
+                )
         else:
             graph_scores = self.gvae_model.compute_graph_anomaly_score(X, adj_3d)
             
-            combined_score = (
-                self.node_recon_weight * graph_scores['sample_node_error'] +
-                self.graph_recon_weight * graph_scores['graph_recon_error'] +
-                self.kl_weight * graph_scores['kl_divergence']
-            )
+            if use_zscore_normalization and self.is_fitted:
+                norm_node_error = self._zscore_normalize(
+                    graph_scores['sample_node_error'],
+                    self.score_stats['sample_node_error']['mean'],
+                    self.score_stats['sample_node_error']['std']
+                )
+                norm_graph_error = self._zscore_normalize(
+                    graph_scores['graph_recon_error'],
+                    self.score_stats['graph_recon_error']['mean'],
+                    self.score_stats['graph_recon_error']['std']
+                )
+                norm_kl = self._zscore_normalize(
+                    graph_scores['kl_divergence'],
+                    self.score_stats['kl_divergence']['mean'],
+                    self.score_stats['kl_divergence']['std']
+                )
+                
+                combined_score = (
+                    self.node_recon_weight * norm_node_error +
+                    self.graph_recon_weight * norm_graph_error +
+                    self.kl_weight * norm_kl
+                )
+                
+                graph_scores['normalized_sample_node_error'] = norm_node_error
+                graph_scores['normalized_graph_recon_error'] = norm_graph_error
+                graph_scores['normalized_kl_divergence'] = norm_kl
+            else:
+                combined_score = (
+                    self.node_recon_weight * graph_scores['sample_node_error'] +
+                    self.graph_recon_weight * graph_scores['graph_recon_error'] +
+                    self.kl_weight * graph_scores['kl_divergence']
+                )
             
             scores = {
                 'combined_score': combined_score,
                 **graph_scores
             }
         
+        scores['combined_score'] = combined_score
+        
         if return_individual:
             return scores
         return combined_score
+    
+    @staticmethod
+    def _zscore_normalize(x: np.ndarray, mean: float, std: float, epsilon: float = 1e-10) -> np.ndarray:
+        normalized = (x - mean) / (std + epsilon)
+        return normalized
+    
+    @staticmethod
+    def compute_stable_mahalanobis(
+        X: np.ndarray,
+        mean: np.ndarray,
+        cov: np.ndarray,
+        regularization: float = 1e-6
+    ) -> np.ndarray:
+        n_samples = X.shape[0]
+        n_features = X.shape[1] if X.ndim > 1 else 1
+        
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        
+        if cov.ndim == 0:
+            cov = np.array([[cov]])
+        
+        n_dim = cov.shape[0]
+        
+        if n_dim == 1 and cov.shape[0] == 1:
+            inv_cov = 1.0 / (cov[0, 0] + regularization)
+            diff = X - mean.reshape(1, -1)
+            mahalanobis_sq = np.sum(diff ** 2 * inv_cov, axis=1)
+            return np.sqrt(np.maximum(mahalanobis_sq, 0))
+        
+        cov_reg = cov + regularization * np.eye(n_dim)
+        
+        try:
+            U, S, Vt = np.linalg.svd(cov_reg, full_matrices=True)
+            
+            eps = 1e-10
+            S_inv = np.where(S > eps, 1.0 / S, 0.0)
+            
+            diff = X - mean.reshape(1, -1)
+            diff_rotated = diff @ U
+            
+            mahalanobis_sq = np.sum(diff_rotated ** 2 * S_inv.reshape(1, -1), axis=1)
+            
+            return np.sqrt(np.maximum(mahalanobis_sq, 0))
+        except Exception as e:
+            warnings.warn(f"SVD failed, using fallback method: {e}")
+            try:
+                L = np.linalg.cholesky(cov_reg)
+                inv_L = np.linalg.inv(L)
+                inv_cov = inv_L.T @ inv_L
+                
+                diff = X - mean.reshape(1, -1)
+                mahalanobis_sq = np.sum((diff @ inv_cov) * diff, axis=1)
+                return np.sqrt(np.maximum(mahalanobis_sq, 0))
+            except:
+                inv_cov = np.eye(n_dim)
+                diff = X - mean.reshape(1, -1)
+                mahalanobis_sq = np.sum((diff @ inv_cov) * diff, axis=1)
+                return np.sqrt(np.maximum(mahalanobis_sq, 0))
+    
+    @staticmethod
+    def compute_regularized_covariance(
+        X: np.ndarray,
+        regularization: float = 1e-6,
+        method: str = 'shrinkage'
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        mean = np.mean(X, axis=0)
+        n_samples = X.shape[0]
+        
+        if X.ndim == 1:
+            X = X.reshape(-1, 1)
+        
+        X_centered = X - mean.reshape(1, -1)
+        
+        if method == 'shrinkage':
+            sample_cov = np.cov(X_centered, rowvar=False, bias=True)
+            
+            if sample_cov.ndim == 0:
+                sample_cov = np.array([[sample_cov]])
+            
+            n_features = sample_cov.shape[0]
+            
+            if n_features > 1:
+                variances = np.diag(sample_cov)
+                avg_variance = np.mean(variances)
+                
+                target = avg_variance * np.eye(n_features)
+                
+                lambda_ = regularization
+                if lambda_ is None or lambda_ <= 0:
+                    if n_samples > 1:
+                        lambda_ = min(1.0, n_features * (n_samples - 1) / (n_samples * n_samples))
+                    else:
+                        lambda_ = 0.5
+                
+                shrunk_cov = (1 - lambda_) * sample_cov + lambda_ * target
+            else:
+                shrunk_cov = sample_cov + regularization
+            
+            return mean, shrunk_cov
+        
+        elif method == 'diagonal':
+            sample_cov = np.cov(X_centered, rowvar=False, bias=True)
+            if sample_cov.ndim == 0:
+                sample_cov = np.array([[sample_cov]])
+            
+            n_features = sample_cov.shape[0]
+            reg_cov = sample_cov + regularization * np.eye(n_features)
+            
+            return mean, reg_cov
+        
+        else:
+            sample_cov = np.cov(X_centered, rowvar=False, bias=True)
+            if sample_cov.ndim == 0:
+                sample_cov = np.array([[sample_cov]])
+            
+            return mean, sample_cov
 
     def predict(
         self,
@@ -413,7 +629,9 @@ class GVAEAnomalyDetector:
         adj: Optional[np.ndarray] = None,
         n_samples: Optional[int] = None,
         validate_distance: bool = True,
-        min_mahalanobis_threshold: float = 2.0
+        min_mahalanobis_threshold: float = 2.0,
+        regularization: float = 1e-6,
+        cov_method: str = 'shrinkage'
     ) -> Tuple[np.ndarray, np.ndarray]:
         if not self.use_adversarial:
             raise RuntimeError("Hard anomaly generation requires adversarial training. Set use_adversarial=True.")
@@ -429,7 +647,7 @@ class GVAEAnomalyDetector:
         )
         
         if validate_distance:
-            print("Validating anomaly separation using Mahalanobis distance...")
+            print("Validating anomaly separation using stable Mahalanobis distance...")
             
             if X_real.ndim == 3:
                 X_real_reshaped = X_real.reshape(X_real.shape[0], -1)
@@ -438,35 +656,37 @@ class GVAEAnomalyDetector:
                 X_real_reshaped = X_real
                 X_anomaly_reshaped = X_anomaly
             
-            normal_mean = np.mean(X_real_reshaped, axis=0)
-            normal_cov = np.cov(X_real_reshaped, rowvar=False)
+            normal_mean, normal_cov = self.compute_regularized_covariance(
+                X_real_reshaped,
+                regularization=regularization,
+                method=cov_method
+            )
             
-            if normal_cov.ndim == 0:
-                normal_cov = np.array([[normal_cov]])
+            print(f"  Using {cov_method} covariance regularization (lambda={regularization})")
             
-            try:
-                inv_cov = np.linalg.inv(normal_cov + np.eye(normal_cov.shape[0]) * 1e-6)
-            except:
-                inv_cov = np.eye(normal_cov.shape[0])
+            mahalanobis_distances = self.compute_stable_mahalanobis(
+                X_anomaly_reshaped,
+                normal_mean,
+                normal_cov,
+                regularization=regularization
+            )
             
-            valid_indices = []
-            for i in range(len(X_anomaly_reshaped)):
-                diff = X_anomaly_reshaped[i] - normal_mean
-                mahalanobis_sq = np.dot(np.dot(diff, inv_cov), diff)
-                mahalanobis = np.sqrt(np.maximum(mahalanobis_sq, 0))
-                
-                if mahalanobis >= min_mahalanobis_threshold:
-                    valid_indices.append(i)
+            valid_indices = np.where(mahalanobis_distances >= min_mahalanobis_threshold)[0]
             
-            if len(valid_indices) < len(X_anomaly):
-                print(f"  {len(valid_indices)}/{len(X_anomaly)} anomalies passed validation")
-                
-                if len(valid_indices) == 0:
-                    print("  Warning: No anomalies passed validation. Using all generated anomalies.")
-                    valid_indices = list(range(len(X_anomaly)))
-                
-                X_anomaly = X_anomaly[valid_indices]
-                validity = validity[valid_indices]
+            n_valid = len(valid_indices)
+            n_total = len(X_anomaly)
+            
+            print(f"  Mahalanobis distance stats:")
+            print(f"    Mean: {np.mean(mahalanobis_distances):.4f}, Std: {np.std(mahalanobis_distances):.4f}")
+            print(f"    Min: {np.min(mahalanobis_distances):.4f}, Max: {np.max(mahalanobis_distances):.4f}")
+            print(f"  {n_valid}/{n_total} anomalies passed validation (threshold: {min_mahalanobis_threshold})")
+            
+            if n_valid == 0:
+                print("  Warning: No anomalies passed validation. Using all generated anomalies.")
+                valid_indices = list(range(n_total))
+            
+            X_anomaly = X_anomaly[valid_indices]
+            validity = validity[valid_indices]
         
         return X_anomaly, validity
 

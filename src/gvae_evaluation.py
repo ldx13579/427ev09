@@ -25,6 +25,16 @@ class PhaseMetrics:
     threshold: float
 
 
+@dataclass
+class IncrementalAdaptationMetrics:
+    phase_name: str
+    before_finetune: Optional[PhaseMetrics]
+    after_finetune: Optional[PhaseMetrics]
+    f1_improvement: float
+    fpr_reduction: float
+    finetune_samples: int
+
+
 class GVAEEvaluator:
     def __init__(
         self,
@@ -45,6 +55,8 @@ class GVAEEvaluator:
         self.models = {}
         self.results = {}
         self.phase_metrics = {}
+        self.incremental_metrics = {}
+        self.baseline_metrics = {}
 
     def register_model(
         self,
@@ -236,6 +248,82 @@ class GVAEEvaluator:
         except Exception as e:
             warnings.warn(f"Error evaluating model '{name}': {e}")
             return None
+    
+    def finetune_model_on_phase(
+        self,
+        name: str,
+        X_phase: np.ndarray,
+        y_phase: np.ndarray,
+        adjacency: Optional[np.ndarray] = None,
+        finetune_epochs: int = 10,
+        batch_size: int = 32,
+        verbose: int = 0
+    ) -> int:
+        if name not in self.models:
+            warnings.warn(f"Model '{name}' not registered")
+            return 0
+        
+        model_info = self.models[name]
+        if not model_info['is_fitted']:
+            warnings.warn(f"Model '{name}' not fitted")
+            return 0
+        
+        model = model_info['model']
+        model_type = model_info['type']
+        
+        normal_mask = y_phase == 0
+        X_normal = X_phase[normal_mask]
+        
+        n_normal = len(X_normal)
+        if n_normal == 0:
+            warnings.warn(f"No normal samples in phase for finetuning")
+            return 0
+        
+        if verbose >= 1:
+            print(f"    Finetuning '{name}' on {n_normal} normal samples...")
+        
+        try:
+            if model_type == 'gvae':
+                if adjacency is None:
+                    adjacency = model.adjacency_matrix
+                
+                model.train(
+                    X_train=X_normal,
+                    adj_train=adjacency,
+                    epochs=finetune_epochs,
+                    batch_size=batch_size,
+                    verbose=0
+                )
+            
+            elif model_type == 'vaegmm':
+                X_flat = X_normal.reshape(X_normal.shape[0], -1)
+                if hasattr(model, 'update_gmm'):
+                    model.update_gmm(X_flat)
+                elif hasattr(model.vae, 'train'):
+                    model.vae.train(
+                        X_flat,
+                        epochs=finetune_epochs,
+                        batch_size=batch_size,
+                        verbose=0
+                    )
+            
+            elif model_type == 'traditional':
+                X_flat = X_normal.reshape(X_normal.shape[0], -1)
+                if hasattr(model.model, 'train'):
+                    model.model.train(
+                        X_flat,
+                        epochs=finetune_epochs,
+                        batch_size=batch_size,
+                        verbose=0
+                    )
+            
+            return n_normal
+            
+        except Exception as e:
+            warnings.warn(f"Error during finetuning: {e}")
+            import traceback
+            traceback.print_exc()
+            return 0
 
     def run_drift_evaluation(
         self,
@@ -244,10 +332,14 @@ class GVAEEvaluator:
         adjacency: Optional[np.ndarray] = None,
         epochs: int = 50,
         batch_size: int = 32,
-        verbose: int = 1
+        verbose: int = 1,
+        enable_incremental_finetune: bool = True,
+        finetune_epochs: int = 10
     ) -> Dict:
         print("\n" + "="*70)
         print("Running Sensor Drift Evaluation")
+        if enable_incremental_finetune:
+            print("  with Incremental Adaptation Evaluation")
         print("="*70)
         
         if adjacency is None:
@@ -294,26 +386,136 @@ class GVAEEvaluator:
                 continue
             
             phase_results = {}
+            phase_incremental = {}
             
             for name in self.models.keys():
-                metrics = self.evaluate_model(name, X_phase, y_phase, adjacency)
+                print(f"\n    --- Model: {name} ---")
                 
-                if metrics:
-                    metrics.phase_name = phase_name
-                    phase_results[name] = metrics
+                metrics_before = self.evaluate_model(name, X_phase, y_phase, adjacency)
+                
+                if metrics_before:
+                    metrics_before.phase_name = phase_name
                     
-                    print(f"    {name}: F1={metrics.f1_score:.4f}, "
-                          f"FPR={metrics.false_positive_rate:.4f}")
+                    print(f"    Before finetune: F1={metrics_before.f1_score:.4f}, "
+                          f"FPR={metrics_before.false_positive_rate:.4f}")
+                    
+                    metrics_after = None
+                    finetune_samples = 0
+                    
+                    if enable_incremental_finetune:
+                        finetune_samples = self.finetune_model_on_phase(
+                            name=name,
+                            X_phase=X_phase,
+                            y_phase=y_phase,
+                            adjacency=adjacency,
+                            finetune_epochs=finetune_epochs,
+                            batch_size=batch_size,
+                            verbose=verbose
+                        )
+                        
+                        if finetune_samples > 0:
+                            metrics_after = self.evaluate_model(name, X_phase, y_phase, adjacency)
+                            
+                            if metrics_after:
+                                metrics_after.phase_name = phase_name
+                                print(f"    After finetune:  F1={metrics_after.f1_score:.4f}, "
+                                      f"FPR={metrics_after.false_positive_rate:.4f}")
+                                
+                                f1_improvement = metrics_after.f1_score - metrics_before.f1_score
+                                fpr_reduction = metrics_before.false_positive_rate - metrics_after.false_positive_rate
+                                
+                                print(f"    Improvement:    F1={f1_improvement:+.4f}, "
+                                      f"FPR={fpr_reduction:+.4f}")
+                    
+                    phase_incremental[name] = IncrementalAdaptationMetrics(
+                        phase_name=phase_name,
+                        before_finetune=metrics_before,
+                        after_finetune=metrics_after,
+                        f1_improvement=f1_improvement if metrics_after else 0.0,
+                        fpr_reduction=fpr_reduction if metrics_after else 0.0,
+                        finetune_samples=finetune_samples
+                    )
+                    
+                    phase_results[name] = metrics_after if metrics_after else metrics_before
                     
                     if phase_name not in self.phase_metrics:
                         self.phase_metrics[phase_name] = {}
-                    self.phase_metrics[phase_name][name] = metrics
+                    self.phase_metrics[phase_name][name] = phase_results[name]
+                    
+                    if phase_name not in self.incremental_metrics:
+                        self.incremental_metrics[phase_name] = {}
+                    self.incremental_metrics[phase_name][name] = phase_incremental[name]
             
             results[phase_name] = phase_results
+            results[f"{phase_name}_incremental"] = phase_incremental
         
         self.results['drift_evaluation'] = results
         
+        if enable_incremental_finetune:
+            self._print_incremental_summary()
+        
         return results
+    
+    def _print_incremental_summary(self):
+        if not self.incremental_metrics:
+            return
+        
+        print("\n" + "="*70)
+        print("INCREMENTAL ADAPTATION SUMMARY")
+        print("="*70)
+        
+        print("\nPhase-wise F1-Score Improvement:")
+        print("-"*70)
+        
+        header = "Phase".ljust(25)
+        for model_name in self.models.keys():
+            header += f"{model_name[:20]:<25}"
+        print(header)
+        print("-"*70)
+        
+        for phase_name, model_results in self.incremental_metrics.items():
+            row = phase_name.ljust(25)
+            for model_name in self.models.keys():
+                if model_name in model_results:
+                    incr = model_results[model_name]
+                    if incr.after_finetune:
+                        before = incr.before_finetune.f1_score if incr.before_finetune else 0
+                        after = incr.after_finetune.f1_score if incr.after_finetune else 0
+                        improvement = after - before
+                        row += f"{before:.3f}→{after:.3f} ({improvement:+.3f})".ljust(25)
+                    else:
+                        row += "No finetune".ljust(25)
+                else:
+                    row += "N/A".ljust(25)
+            print(row)
+        
+        print("\nOverall Incremental Adaptation Performance:")
+        print("-"*70)
+        
+        for model_name in self.models.keys():
+            all_improvements = []
+            all_fpr_reductions = []
+            n_phases = 0
+            
+            for phase_name, model_results in self.incremental_metrics.items():
+                if model_name in model_results:
+                    incr = model_results[model_name]
+                    if incr.after_finetune:
+                        all_improvements.append(incr.f1_improvement)
+                        all_fpr_reductions.append(incr.fpr_reduction)
+                        n_phases += 1
+            
+            if n_phases > 0:
+                avg_improvement = np.mean(all_improvements)
+                avg_fpr_reduction = np.mean(all_fpr_reductions)
+                std_improvement = np.std(all_improvements)
+                
+                print(f"\n  {model_name}:")
+                print(f"    Average F1 improvement: {avg_improvement:+.4f} (±{std_improvement:.4f})")
+                print(f"    Average FPR reduction:   {avg_fpr_reduction:+.4f}")
+                print(f"    Phases evaluated:        {n_phases}")
+        
+        print("\n" + "="*70)
 
     def get_comparison_summary(self) -> Dict:
         summary = {
